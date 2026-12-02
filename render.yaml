@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: labronics-attendance
+    runtime: docker
+    plan: starter          # persistent disks need a paid plan
+    disk:
+      name: data
+      mountPath: /data     # ChromaDB, stamped photos and uploaded files live here
+      sizeGB: 2
+    envVars:
+      - key: REPORT_USER
+        value: report
+      - key: REPORT_PASS
+        sync: false        # you type these in the Render dashboard
+      - key: REGISTER_USER
+        value: register
+      - key: REGISTER_PASS
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: TIMEZONE
+        value: Asia/Kolkata

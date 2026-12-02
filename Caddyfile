@@ -1,0 +1,5 @@
+# For an EC2/VPS: gives you free HTTPS (the camera needs HTTPS).
+# Replace with your domain, point its DNS A record at the server.
+attendance.yourcompany.com {
+    reverse_proxy app:8000
+}
