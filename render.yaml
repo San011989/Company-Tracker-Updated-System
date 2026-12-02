@@ -2,21 +2,29 @@ services:
   - type: web
     name: labronics-attendance
     runtime: docker
-    plan: starter          # persistent disks need a paid plan
+    # Cheapest paid size (512 MB RAM). Persistent disks need a paid plan.
+    # If the service crashes with "out of memory", change to: standard   (1 CPU, 2 GB RAM)
+    plan: starter
+    healthCheckPath: /api/health
     disk:
       name: data
       mountPath: /data     # ChromaDB, stamped photos and uploaded files live here
       sizeGB: 2
     envVars:
+      # Render asks you for every value marked "sync: false" when you create the Blueprint
       - key: REPORT_USER
-        value: report
+        sync: false
       - key: REPORT_PASS
-        sync: false        # you type these in the Render dashboard
+        sync: false
       - key: REGISTER_USER
-        value: register
+        sync: false
       - key: REGISTER_PASS
         sync: false
       - key: OPENAI_API_KEY
+        sync: false
+      - key: GOOGLE_MAPS_API_KEY
+        sync: false
+      - key: GOOGLE_MAPS_BROWSER_KEY
         sync: false
       - key: SECRET_KEY
         generateValue: true
