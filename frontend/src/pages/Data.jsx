@@ -10,16 +10,40 @@ const SUGGEST = [
   "Summarize the uploaded files",
 ];
 
+const columnsOf = (rows) => [...new Set(rows.flatMap((r) => Object.keys(r)))];
+const ICON = { document: "📄", table: "📊", attendance: "🗓️", staff: "👥" };
+
 function toCsv(rows) {
-  const cols = Object.keys(rows[0]);
+  const cols = columnsOf(rows);
   const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const full = (c, v) => (PHOTO.includes(c) && v ? location.origin + v : v);
   return "\ufeff" + [cols.map(esc).join(","), ...rows.map((r) => cols.map((c) => esc(full(c, r[c]))).join(","))].join("\n");
 }
 
+function References({ refs, onDownload }) {
+  if (!refs?.length) return null;
+  return (
+    <div className="refs">
+      <strong>References</strong>
+      {refs.map((r, i) => (
+        <details key={i} className="ref" open>
+          <summary>
+            <span>{ICON[r.kind] || "📄"} <b>{r.file}</b></span>
+            {r.where && <span className="muted"> · {r.where}</span>}
+          </summary>
+          {r.snippet && <pre>{r.snippet}</pre>}
+          {(r.kind === "document" || r.kind === "table") && (
+            <button type="button" className="ghost" onClick={() => onDownload(r.file)}>Download this file</button>
+          )}
+        </details>
+      ))}
+    </div>
+  );
+}
+
 function RowsTable({ rows }) {
   if (!rows?.length) return null;
-  const cols = Object.keys(rows[0]);
+  const cols = columnsOf(rows);
   const save = () => {
     const url = URL.createObjectURL(new Blob([toCsv(rows)], { type: "text/csv" }));
     Object.assign(document.createElement("a"), { href: url, download: "result.csv" }).click();
@@ -76,7 +100,7 @@ export default function Data({ onExpired }) {
     setBusy(true);
     try {
       const r = await api.ask(question, history);
-      setMsgs((m) => [...m, { role: "assistant", content: r.answer, rows: r.rows, sources: r.sources }]);
+      setMsgs((m) => [...m, { role: "assistant", content: r.answer, rows: r.rows, references: r.references }]);
     } catch (e) {
       if (e.status === 401) return onExpired();
       setMsgs((m) => [...m, { role: "assistant", content: e.message, error: true }]);
@@ -121,8 +145,8 @@ export default function Data({ onExpired }) {
           {msgs.map((m, i) => (
             <div key={i} className={`msg ${m.role} ${m.error ? "bad" : ""}`}>
               <div className="bubble">{m.content}</div>
-              {m.sources?.length > 0 && <div className="muted">Source: {m.sources.join(", ")}</div>}
               <RowsTable rows={m.rows} />
+              <References refs={m.references} onDownload={(name) => run(() => api.downloadFile(name))} />
             </div>
           ))}
           {busy && <div className="msg assistant"><div className="bubble muted">Looking it up…</div></div>}

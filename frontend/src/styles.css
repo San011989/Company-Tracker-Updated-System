@@ -122,3 +122,9 @@ td a { color: var(--navy-2); }
 .legend b { margin-left: 6px; }
 
 iframe.livemap { width: 100%; display: block; }
+
+/* references under an answer */
+.refs { width: 100%; display: grid; gap: 6px; background: #f7f8fc; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: 14px; }
+.ref summary { cursor: pointer; }
+.ref pre { margin: 6px 0; padding: 8px 10px; background: #fff; border: 1px solid var(--line); border-radius: 8px; white-space: pre-wrap; word-break: break-word; max-height: 160px; overflow: auto; font: 13px/1.45 ui-monospace, Consolas, monospace; }
+.ref .ghost { padding: 4px 8px; font-size: 13px; }

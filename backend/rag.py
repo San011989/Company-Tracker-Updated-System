@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 import loaders
+from tablesearch import search_tables
 from core import (CAPTURE_DIR, TABLES_DIR, UPLOAD_DIR, WORK_HOURS, TZ, all_staff, daily_rows, docs_col,
                   now, require_role)
 
@@ -24,7 +25,7 @@ CHAT_MODEL = os.getenv("CHAT_MODEL", "gpt-4o-mini")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "text-embedding-3-small")
 MAX_UPLOAD_MB = 50
 EXPORT_COLS = ["date", "name", "project_name", "designation", "check_in", "check_out", "hours", "status",
-               "city", "state", "lat", "lon", "in_photo", "out_photo"]
+               "city", "district", "state", "lat", "lon", "in_photo", "out_photo"]
 
 _client = None
 
@@ -253,18 +254,23 @@ TOOLS = [
         "description": "Registered staff profiles (project, designation, email, contact, state, district, joining date).",
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}}}},
     {"type": "function", "function": {
+        "name": "read_table",
+        "description": "Rows of uploaded CSV/Excel files. Case-insensitive text match on every cell, so use it for ANY "
+                       "question about a person, value or row in a spreadsheet ('data of venna', 'score of Punit', "
+                       "'show the table'). 'contains' takes the user's own words (partial words are fine). "
+                       "Leave 'file' empty to search all uploaded tables.",
+        "parameters": {"type": "object", "properties": {
+            "contains": {"type": "string", "description": "Word(s) to find in a row, exactly as the user typed them. Omit to read the first rows."},
+            "file": {"type": "string", "description": "Optional file name (partial is fine)"},
+            "max_rows": {"type": "integer"}}}}},
+    {"type": "function", "function": {
         "name": "search_documents",
-        "description": "Search the files the admin uploaded (PDF, CSV, Excel, TXT). For summary / overview / column "
-                       "questions include the word 'overview' in the query.",
+        "description": "Meaning-based search of uploaded PDF / TXT / MD files and spreadsheet summaries. Best for "
+                       "questions about topics and content. For a specific person or value inside a spreadsheet use "
+                       "read_table instead. For summary / overview / column questions include 'overview' in the query.",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string"}, "file": {"type": "string", "description": "Optional file name to limit the search"}},
             "required": ["query"]}}},
-    {"type": "function", "function": {
-        "name": "read_table",
-        "description": "Rows of an uploaded CSV/Excel file. Use for 'show the data' or rows for one person/value.",
-        "parameters": {"type": "object", "properties": {
-            "file": {"type": "string"}, "contains": {"type": "string", "description": "Only rows containing this text"},
-            "max_rows": {"type": "integer"}}, "required": ["file"]}}},
 ]
 
 
@@ -273,15 +279,34 @@ def system_prompt() -> str:
     return (
         f"You are the assistant inside Labronics' attendance system. Today is {t:%A %d %B %Y} (timezone {TZ.key}).\n"
         "Answer only from tool results; never guess names, times or numbers. Quote them exactly.\n"
+        "Use the user's words exactly: 'venna' stays 'venna'. Never add a surname or detail the user did not type. "
+        "A short follow-up refers to the previous turn.\n"
         f"Status meanings: Green = worked {WORK_HOURS:g}h or more, Red = less, Working = checked in today and not out, "
         "No check-out = never checked out, Absent = no attendance that day.\n"
+        "UPLOADED FILES: for anything about a person, value or row in a spreadsheet/CSV, call read_table with "
+        "contains=<the user's word(s)> BEFORE saying anything is missing. If it returns did_you_mean, try those. "
+        "Say 'not found' only after read_table (and search_documents when useful) found nothing, and then mention "
+        "which files you searched and any did_you_mean names. For PDF/TXT content use search_documents.\n"
         "The app shows the full rows from query_attendance and read_table in a table (with photos and a CSV download) "
-        "right under your answer, so do NOT list the rows again. Give a short answer: counts, who stands out, what the "
-        "table holds. Mention that photos are in the table when asked for them.\n"
-        "For uploaded files use search_documents / read_table and name the source file (and page or sheet).\n"
-        "If the tools return nothing relevant, say so plainly. Commands such as 'show', 'list' or 'download' are requests: "
-        "fetch the data. Resolve words like 'today', 'yesterday', 'this week', 'this month' from today's date."
+        "and lists the exact references (file, sheet/page, rows, text) under your answer, so do NOT repeat the rows. "
+        "Give a short answer: what was found, counts, who stands out.\n"
+        "When your answer used uploaded files, finish with one line: Reference: <file name> (sheet / page / rows).\n"
+        "Commands such as 'show', 'list' or 'download' are requests: fetch the data. "
+        "Resolve 'today', 'yesterday', 'this week', 'this month' from today's date."
     )
+
+
+def add_ref(state: dict, kind: str, file: str, where: str = "", snippet: str = ""):
+    key = (kind, file, where, snippet[:60])
+    if key in state["seen"] or len(state["refs"]) >= 12:
+        return
+    state["seen"].add(key)
+    state["refs"].append({"kind": kind, "file": file, "where": where, "snippet": snippet})
+
+
+def _source_names() -> dict:
+    return {loaders._safe(m.get("source", "")): m.get("source", "")
+            for m in docs_col.get(include=["metadatas"])["metadatas"]}
 
 
 def run_tool(name: str, args: dict, state: dict):
@@ -293,41 +318,55 @@ def run_tool(name: str, args: dict, state: dict):
         except ValueError:
             return {"error": "Dates must be YYYY-MM-DD"}
         state["rows"] = rows[:500]
+        who = f" · {args['name']}" if args.get("name") else ""
+        add_ref(state, "attendance", "Attendance database", f"{a} to {b}{who}", f"{len(rows)} attendance rows found")
         slim = [{**{k: v for k, v in r.items() if k not in ("in_photo", "out_photo")},
                  "has_in_photo": bool(r["in_photo"]), "has_out_photo": bool(r["out_photo"])} for r in rows[:150]]
         return {"total_rows": len(rows), "rows": slim}
     if name == "list_staff":
         q = (args.get("name") or "").lower()
         keep = ("name", "project_name", "designation", "gender", "email", "contact", "employee_since", "state", "district")
-        return [{k: s.get(k, "") for k in keep} for s in all_staff() if q in s["name"].lower()]
+        out = [{k: s.get(k, "") for k in keep} for s in all_staff() if q in s["name"].lower()]
+        add_ref(state, "staff", "Registered staff", args.get("name") or "all", f"{len(out)} staff profiles")
+        return out
+    if name == "read_table":
+        r = search_tables(str(TABLES_DIR), args.get("file"), args.get("contains"),
+                          min(int(args.get("max_rows") or 100), 500), _source_names())
+        if not r["searched"]:
+            return {"error": "No uploaded spreadsheet or CSV matches. Upload one first, or use search_documents."}
+        for ref in r["refs"]:
+            add_ref(state, ref["kind"], ref["file"], ref["where"], ref["snippet"])
+            state["sources"].add(ref["file"])
+        if r["rows"]:
+            state["rows"] = r["rows"]
+        return {"total_matching_rows": r["total_matching"], "searched": r["searched"], "note": r["note"],
+                "did_you_mean": r["did_you_mean"], "columns": r["columns"], "rows": r["rows"][:40]}
     if name == "search_documents":
         n = docs_col.count()
         if n == 0:
             return {"results": [], "note": "No documents have been uploaded yet."}
-        kw = {"query_embeddings": [embed([args["query"]])[0]], "n_results": min(6, n),
+        kw = {"query_embeddings": [embed([args["query"]])[0]], "n_results": min(8, n),
               "include": ["documents", "metadatas", "distances"]}
         if args.get("file"):
             kw["where"] = {"source": args["file"]}
         r = docs_col.query(**kw)
         out = []
         for doc, m, dist in zip(r["documents"][0], r["metadatas"][0], r["distances"][0]):
-            state["sources"].add(m.get("source", "?"))
-            out.append({"source": m.get("source"), "page": (m.get("page", -1) + 1) if "page" in m else None,
-                        "sheet": m.get("sheet"), "distance": round(dist, 3), "text": doc})
+            src = m.get("source", "?")
+            parts = []
+            if m.get("sheet"):
+                parts.append(f"Sheet {m['sheet']}")
+            if "page" in m:
+                parts.append(f"Page {m['page'] + 1}")
+            if m.get("row_start"):
+                parts.append(f"Rows {m['row_start']}-{m['row_end']}")
+            if m.get("type") == "overview":
+                parts.append("Overview")
+            where = " · ".join(parts)
+            state["sources"].add(src)
+            add_ref(state, "table" if m.get("sheet") else "document", src, where, doc[:600])
+            out.append({"source": src, "where": where, "distance": round(dist, 3), "text": doc})
         return {"results": out}
-    if name == "read_table":
-        prefix = f"{loaders._safe(args.get('file', ''))}__"
-        files = sorted(p for p in TABLES_DIR.glob("*.csv") if p.name.startswith(prefix))
-        if not files:
-            return {"error": "No table found with that file name. Use search_documents to see what exists."}
-        df = pd.read_csv(files[0], dtype=str, keep_default_na=False, encoding="utf-8-sig")
-        if args.get("contains"):
-            q = args["contains"].lower()
-            df = df[df.apply(lambda r: any(q in str(v).lower() for v in r), axis=1)]
-        state["sources"].add(args["file"])
-        rows = df.head(min(int(args.get("max_rows") or 100), 500)).to_dict("records")
-        state["rows"] = rows
-        return {"total_matching_rows": len(df), "columns": list(df.columns), "rows": rows[:40]}
     return {"error": f"Unknown tool {name}"}
 
 
@@ -345,13 +384,17 @@ def ask(b: AskIn):
         if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
             msgs.append({"role": m["role"], "content": m["content"][:1500]})
     msgs.append({"role": "user", "content": b.question})
-    state = {"rows": [], "sources": set()}
+    state = {"rows": [], "sources": set(), "refs": [], "seen": set()}
+
+    def reply(text):
+        return {"answer": text, "rows": state["rows"], "sources": sorted(state["sources"]), "references": state["refs"]}
+
     try:
-        for _ in range(5):
+        for _ in range(6):
             resp = ai().chat.completions.create(model=CHAT_MODEL, messages=msgs, tools=TOOLS, temperature=0)
             m = resp.choices[0].message
             if not m.tool_calls:
-                return {"answer": m.content or "", "rows": state["rows"], "sources": sorted(state["sources"])}
+                return reply(m.content or "")
             msgs.append(m.model_dump(exclude_none=True))
             for tc in m.tool_calls:
                 try:
@@ -361,8 +404,7 @@ def ask(b: AskIn):
                 except Exception as e:
                     result = {"error": str(e)}
                 msgs.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result, default=str)[:30000]})
-        return {"answer": "That question needed too many steps. Try asking for a smaller date range.",
-                "rows": state["rows"], "sources": sorted(state["sources"])}
+        return reply("That question needed too many steps. Try asking for a smaller date range.")
     except HTTPException:
         raise
     except Exception as e:
